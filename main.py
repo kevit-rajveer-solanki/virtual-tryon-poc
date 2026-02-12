@@ -139,98 +139,138 @@ async def call_vertex_ai_api(model_name: str, instance: dict, parameters: dict) 
     logger.info(f"Calling Vertex AI model: {model_name} at {url}")
     logger.debug(f"Payload: {json.dumps(payload, indent=2)}")
 
-    import httpx # Using httpx for async requests
-
     async with httpx.AsyncClient() as client:
-        response = await client.post(url, headers=headers, json=payload, timeout=300.0) # Increased timeout
-        response.raise_for_status() # Raise an exception for 4xx or 5xx status codes
-        return response.json()
+        try:
+            response = await client.post(url, headers=headers, json=payload, timeout=300.0) # Increased timeout
+            response.raise_for_status() # Raise an exception for 4xx or 5xx status codes
+            return response.json()
+        except httpx.HTTPStatusError as e:
+            logger.error(f"HTTP Status Error for {model_name}: {e.response.status_code} - {e.response.text}")
+            raise HTTPException(status_code=e.response.status_code, detail=f"Vertex AI API error for {model_name}: {e.response.text}")
+        except httpx.RequestError as e:
+            logger.error(f"Request Error for {model_name}: {e}")
+            raise HTTPException(status_code=500, detail=f"Vertex AI API request failed for {model_name}: {e}")
 
-async def virtual_try_on(person_image_bytes: bytes, product_image_bytes: bytes) -> str:
+async def virtual_try_on(person_image_bytes: bytes, product_image_bytes: bytes) -> dict:
     """
-    Calls the Vertex AI Virtual Try-On API (virtual-try-on-001).
+    Calls the Vertex AI Virtual Try-On API (virtual-try-on-001) with the strictly required schema.
     Returns the base try-on image as a base64 string.
     """
+    # Step 3: Validate File Reading
+    if not person_image_bytes:
+        logger.error("Person image file is empty or missing.")
+        raise HTTPException(status_code=400, detail="Person image file is empty.")
+    if not product_image_bytes:
+        logger.error("Product image file is empty or missing.")
+        raise HTTPException(status_code=400, detail="Product image file is empty.")
+
     person_base64 = base64.b64encode(person_image_bytes).decode("utf-8")
     product_base64 = base64.b64encode(product_image_bytes).decode("utf-8")
 
-    instance = {
-        "person_image": {"bytes_base64_decoded": person_base64},
-        "garment_image": {"bytes_base64_decoded": product_base64},
-    }
-    
-    # The documentation for virtual-try-on-001 suggests background_image is not
-    # part of the instance directly for the base try-on. It's usually for composition.
-    # If a default background is needed for the initial try-on, it would be handled
-    # differently or in the subsequent editing stage. For now, we assume Stage A
-    # produces a try-on on a transparent/default background.
+    # Step 2: Validate Base64 Encoding
+    logger.debug(f"Length of person_b64: {len(person_base64)} characters")
+    logger.debug(f"Length of product_b64: {len(product_base64)} characters")
+    if len(person_base64) < 1000:
+        logger.warning("Person image base64 string is less than 1000 characters. May indicate a small or invalid image.")
+    if len(product_base64) < 1000:
+        logger.warning("Product image base64 string is less than 1000 characters. May indicate a small or invalid image.")
 
-    # Parameters can be empty or specific to the model if available.
-    parameters = {} 
+    # Step 1: Strictly Follow Required Schema
+    instance = {
+        "personImage": {
+            "image": {
+                "bytesBase64Encoded": person_base64
+            }
+        },
+        "productImages": [
+            {
+                "image": {
+                    "bytesBase64Encoded": product_base64
+                }
+            }
+        ]
+    }
+
+    # Step 1 & 6: No "parameters" block for now. No background logic in this function.
+    parameters = {}
+
+    # Step 4: Add Debug Logging before API call
+    model_name = "virtual-try-on-001"
+    url_endpoint = (
+        f"https://{GCP_REGION}-aiplatform.googleapis.com/v1/projects/"
+        f"{GCP_PROJECT_ID}/locations/{GCP_REGION}/publishers/google/models/"
+        f"{model_name}:predict"
+    )
+    logger.debug(f"Calling endpoint: {url_endpoint}")
+    logger.debug(f"Payload keys: {list(instance.keys())}")
+    logger.debug(f"Length of productImages array: {len(instance['productImages'])}")
 
     try:
         response_json = await call_vertex_ai_api(
-            "virtual-try-on-001", instance, parameters
+            model_name, instance, parameters
         )
-        
+
         # Expecting the result to be in 'predictions' and contain 'try_on_image'
-        # The exact structure depends on the model's output.
+        # Output format should also use "bytesBase64Encoded" for consistency based on input.
         if response_json and "predictions" in response_json and len(response_json["predictions"]) > 0:
             prediction = response_json["predictions"][0]
-            if "try_on_image" in prediction and "bytes_base64_decoded" in prediction["try_on_image"]:
-                # The try_on_image itself is already base64 encoded by the model.
-                # We just need to return it directly.
-                return prediction["try_on_image"]["bytes_base64_decoded"]
-            else:
-                raise ValueError("Try-on image not found in the Vertex AI response.")
-        else:
-            raise ValueError("Invalid response structure from Virtual Try-On API.")
-    except Exception as e:
-        logger.error(f"Error during virtual try-on: {e}")
-        raise HTTPException(status_code=500, detail=f"Virtual try-on failed: {e}")
+            
+            if "bytesBase64Encoded" in prediction:
+                generated_image_b64 = prediction["bytesBase64Encoded"]
+                mime_type = prediction.get("mimeType", "image/png") # Safely extract mimeType
 
-async def imagen_image_editing(base_image_base64: str, background_image_bytes: bytes, prompt: str) -> dict:
-    """
-    Calls the Vertex AI Imagen Image Editing API (imagen-3.0-capability-001).
-    Composes the base_image_base64 onto the background_image_bytes using the prompt.
-    Returns a dictionary with 'final_image_base64' and 'mime_type'.
-    """
-    background_base64 = base64.b64encode(background_image_bytes).decode("utf-8")
-
-    instance = {
-        "image": {"bytes_base64_decoded": base_image_base64}, # Output from Stage A
-        "mask": {"bytes_base64_decoded": ""}, # Placeholder, will need actual mask if required by model
-        "prompt": prompt,
-        "edit_mode": "inpaint_masked_regions", # Example, adjust based on actual API capabilities
-        "edit_mask": {"bytes_base64_decoded": ""}, # Placeholder for explicit mask if needed
-        "background_image": {"bytes_base64_decoded": background_base64} # Background for composition
-    }
-
-    # Parameters for imagen-3.0-capability-001
-    parameters = {
-        "sample_count": 1,
-        "seed": 0
-    }
-
-    try:
-        response_json = await call_vertex_ai_api(
-            "imagen-3.0-capability-001", instance, parameters
-        )
-        
-        if response_json and "predictions" in response_json and len(response_json["predictions"]) > 0:
-            prediction = response_json["predictions"][0]
-            if "image" in prediction and "bytes_base64_decoded" in prediction["image"]:
                 return {
-                    "final_image_base64": prediction["image"]["bytes_base64_decoded"],
-                    "mime_type": "image/png" # Assuming output is PNG
+                    "image_base64": generated_image_b64,
+                    "mime_type": mime_type
                 }
             else:
-                raise ValueError("Edited image not found in the Vertex AI response.")
+                logger.error(f"Vertex AI response structure unexpected: 'bytesBase64Encoded' key not found. Full prediction: {prediction}")
+                raise ValueError("'bytesBase64Encoded' key not found in Virtual Try-On response.")
         else:
-            raise ValueError("Invalid response structure from Imagen Image Editing API.")
+            logger.error(f"Invalid or empty response from Virtual Try-On API: {response_json}")
+            raise ValueError("Invalid or empty response from Virtual Try-On API.")
     except Exception as e:
-        logger.error(f"Error during Imagen image editing: {e}")
-        raise HTTPException(status_code=500, detail=f"Image editing failed: {e}")
+        logger.error(f"Error during virtual try-on: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Virtual try-on failed: {e}")
+
+async def imagen_image_editing(base_image_base64: str, background_bytes: bytes, prompt: str) -> dict:
+    background_base64 = base64.b64encode(background_bytes).decode("utf-8")
+
+    instance = {
+        "prompt": prompt,
+        "image": {
+            "bytesBase64Encoded": base_image_base64
+        },
+        "contextImages": [
+            {
+                "bytesBase64Encoded": background_base64
+            }
+        ]
+    }
+
+    parameters = {
+        "sampleCount": 1
+    }
+
+    response_json = await call_vertex_ai_api(
+        "imagen-3.0-capability-001",
+        instance,
+        parameters
+    )
+
+    try:
+        prediction = response_json["predictions"][0]
+        generated_image_b64 = prediction["bytesBase64Encoded"]
+        mime_type = prediction.get("mimeType", "image/png")
+
+        return {
+            "final_image_base64": generated_image_b64,
+            "mime_type": mime_type
+        }
+
+    except (KeyError, IndexError):
+        print("Full Imagen response:", response_json)
+        raise ValueError("Unexpected Imagen response structure.")
 
 # --- API Endpoints ---
 
@@ -265,30 +305,23 @@ async def generate_image(
         
         # Stage A: Virtual Try-On
         logger.info("Starting Virtual Try-On (Stage A)...")
-        try_on_image_base64 = await virtual_try_on(person_bytes, product_bytes)
+        try_on_result = await virtual_try_on(person_bytes, product_bytes)
+        try_on_image_base64 = try_on_result["image_base64"]
         logger.info("Virtual Try-On (Stage A) completed.")
 
         # Stage B: Imagen Image Editing / Background Composition
         logger.info("Starting Imagen Image Editing (Stage B)...")
-        if background:
-            background_bytes = await background.read()
-        else:
-            # If no background provided, create a simple default white background.
-            # This is a placeholder; a more sophisticated default might be needed.
-            # For actual background composition, the Imagen model needs a background.
-            # For simplicity, if no background is given, we'll just use a white image.
-            # In a real scenario, you might want to stop here or use a different model.
-            logger.warning("No background image provided. Using a default white background for composition.")
-            from PIL import Image
-            import io
-            default_bg = Image.new('RGB', (1024, 1024), color = 'white') # Example size
-            byte_arr = io.BytesIO()
-            default_bg.save(byte_arr, format='PNG')
-            background_bytes = byte_arr.getvalue()
+        if not background:
+            raise HTTPException(status_code=400, detail="Background image is required for editing stage.")
+
+        background_bytes = await background.read()
 
         final_result = await imagen_image_editing(
-            try_on_image_base64, background_bytes, imagen_prompt
+            try_on_image_base64,
+            background_bytes,
+            imagen_prompt
         )
+
         logger.info("Imagen Image Editing (Stage B) completed.")
 
         return JSONResponse(content=final_result)
